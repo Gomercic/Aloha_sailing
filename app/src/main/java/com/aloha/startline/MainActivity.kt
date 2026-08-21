@@ -348,6 +348,7 @@ fun StartLineScreen() {
     var regattaReportedGateCrossings by remember { mutableStateOf(setOf<String>()) }
     var regattaPendingCrossings by remember { mutableStateOf<List<PendingRegattaCrossing>>(emptyList()) }
     var regattaCrossingStatus by remember { mutableStateOf<String?>(null) }
+    var regattaLocalEventLog by remember { mutableStateOf<List<RegattaLocalEventLogEntry>>(emptyList()) }
     var regattaPendingStartSnapshot by remember { mutableStateOf<PendingStartSnapshot?>(null) }
     var regattaStartSnapshotSentRaceId by remember { mutableStateOf("") }
     var regattaStartSnapshotSending by remember { mutableStateOf(false) }
@@ -586,6 +587,7 @@ fun StartLineScreen() {
             raceMapBoatMenuExpanded = false
             raceMapSelectedBoatTrack = emptyList()
             regattaCrossingStatus = null
+            regattaLocalEventLog = emptyList()
         }
     }
     LaunchedEffect(currentScreen, regattaEffectiveRaceId, raceMapSelectedBoatId) {
@@ -719,6 +721,17 @@ fun StartLineScreen() {
             ?: averagedRegattaLocation
             ?: return@LaunchedEffect
         regattaStartSnapshotSending = true
+        val startLogId = "start:$raceId"
+        appendOrUpdateRegattaLocalEvent(
+            current = { regattaLocalEventLog },
+            update = { next -> regattaLocalEventLog = next },
+            entry = RegattaLocalEventLogEntry(
+                id = startLogId,
+                label = "Start snapshot",
+                epochMillis = targetEpochMs,
+                uploadStatus = "sending"
+            )
+        )
         launch(Dispatchers.IO) {
             val result = regattaClient.sendStartSnapshot(
                 raceId = raceId,
@@ -727,19 +740,33 @@ fun StartLineScreen() {
                 longitude = locationAtStart.longitude,
                 epochMillis = targetEpochMs
             )
-            if (result is NasCallResult.Ok) {
-                regattaStartSnapshotSentRaceId = raceId
-                regattaPendingStartSnapshot = null
-            } else {
-                regattaPendingStartSnapshot = PendingStartSnapshot(
-                    raceId = raceId,
-                    boatId = boatId,
-                    latitude = locationAtStart.latitude,
-                    longitude = locationAtStart.longitude,
-                    epochMillis = targetEpochMs
-                )
+            withContext(Dispatchers.Main) {
+                if (result is NasCallResult.Ok) {
+                    regattaStartSnapshotSentRaceId = raceId
+                    regattaPendingStartSnapshot = null
+                    updateRegattaLocalEventStatus(
+                        current = { regattaLocalEventLog },
+                        update = { next -> regattaLocalEventLog = next },
+                        id = startLogId,
+                        uploadStatus = "sent"
+                    )
+                } else {
+                    regattaPendingStartSnapshot = PendingStartSnapshot(
+                        raceId = raceId,
+                        boatId = boatId,
+                        latitude = locationAtStart.latitude,
+                        longitude = locationAtStart.longitude,
+                        epochMillis = targetEpochMs
+                    )
+                    updateRegattaLocalEventStatus(
+                        current = { regattaLocalEventLog },
+                        update = { next -> regattaLocalEventLog = next },
+                        id = startLogId,
+                        uploadStatus = "retry"
+                    )
+                }
+                regattaStartSnapshotSending = false
             }
-            regattaStartSnapshotSending = false
         }
     }
     LaunchedEffect(
@@ -788,11 +815,32 @@ fun StartLineScreen() {
         if (newGates.isEmpty()) return@LaunchedEffect
         val prevEpochMs = elapsedToEpochMillis(previousSample.timestampMs)
         val currEpochMs = elapsedToEpochMillis(currentSample.timestampMs)
+        val detectedNow = newGates.map { gate ->
+            val gateLabel = when {
+                gate.type.equals("finish", ignoreCase = true) -> "Finish"
+                gate.name.isNotBlank() -> gate.name
+                else -> "Gate ${gate.order}"
+            }
+            val crossingEpochMs = ((prevEpochMs + currEpochMs) / 2L).coerceAtLeast(1L)
+            Triple(gate, gateLabel, crossingEpochMs)
+        }
+        detectedNow.forEach { (gate, gateLabel, crossingEpochMs) ->
+            appendOrUpdateRegattaLocalEvent(
+                current = { regattaLocalEventLog },
+                update = { next -> regattaLocalEventLog = next },
+                entry = RegattaLocalEventLogEntry(
+                    id = "crossing:${gate.id}",
+                    label = gateLabel,
+                    epochMillis = crossingEpochMs,
+                    uploadStatus = "detected"
+                )
+            )
+        }
+        // Mark locally handled immediately so GPS updates do not re-detect while upload is in flight.
+        regattaReportedGateCrossings = regattaReportedGateCrossings + detectedNow.map { it.first.id }.toSet()
         launch(Dispatchers.IO) {
-            newGates.forEach { gate ->
+            detectedNow.forEach { (gate, gateLabel, crossingEpochMs) ->
                 val gateId = gate.id
-                val gateLabel = gate.name.ifBlank { "Gate ${gate.order}" }
-                val crossingEpochMs = ((prevEpochMs + currEpochMs) / 2L).coerceAtLeast(1L)
                 when (val result = regattaClient.sendClientCrossing(
                     raceId = raceId,
                     boatId = boatId,
@@ -802,17 +850,32 @@ fun StartLineScreen() {
                     )
                 )) {
                     is NasCallResult.Ok -> {
-                        regattaReportedGateCrossings = regattaReportedGateCrossings + gateId
+                        withContext(Dispatchers.Main) {
+                            updateRegattaLocalEventStatus(
+                                current = { regattaLocalEventLog },
+                                update = { next -> regattaLocalEventLog = next },
+                                id = "crossing:$gateId",
+                                uploadStatus = "sent"
+                            )
+                        }
                     }
                     is NasCallResult.Err -> {
-                        regattaPendingCrossings = regattaPendingCrossings + PendingRegattaCrossing(
-                            raceId = raceId,
-                            boatId = boatId,
-                            gateId = gateId,
-                            gateName = gateLabel,
-                            crossingEpochMillis = crossingEpochMs
-                        )
-                        regattaCrossingStatus = "Crossing send failed ($gateLabel): ${result.message}"
+                        withContext(Dispatchers.Main) {
+                            regattaPendingCrossings = regattaPendingCrossings + PendingRegattaCrossing(
+                                raceId = raceId,
+                                boatId = boatId,
+                                gateId = gateId,
+                                gateName = gateLabel,
+                                crossingEpochMillis = crossingEpochMs
+                            )
+                            updateRegattaLocalEventStatus(
+                                current = { regattaLocalEventLog },
+                                update = { next -> regattaLocalEventLog = next },
+                                id = "crossing:$gateId",
+                                uploadStatus = "failed"
+                            )
+                            regattaCrossingStatus = "Crossing send failed ($gateLabel): ${result.message}"
+                        }
                     }
                 }
             }
@@ -1376,6 +1439,14 @@ fun StartLineScreen() {
                 if (snapResult is NasCallResult.Ok) {
                     regattaStartSnapshotSentRaceId = pendingSnap.raceId
                     regattaPendingStartSnapshot = null
+                    withContext(Dispatchers.Main) {
+                        updateRegattaLocalEventStatus(
+                            current = { regattaLocalEventLog },
+                            update = { next -> regattaLocalEventLog = next },
+                            id = "start:${pendingSnap.raceId}",
+                            uploadStatus = "sent"
+                        )
+                    }
                 }
             }
             val pending = regattaPendingCrossings.toList()
@@ -1392,11 +1463,27 @@ fun StartLineScreen() {
                     )) {
                         is NasCallResult.Ok -> {
                             regattaReportedGateCrossings = regattaReportedGateCrossings + pc.gateId
+                            withContext(Dispatchers.Main) {
+                                updateRegattaLocalEventStatus(
+                                    current = { regattaLocalEventLog },
+                                    update = { next -> regattaLocalEventLog = next },
+                                    id = "crossing:${pc.gateId}",
+                                    uploadStatus = "sent"
+                                )
+                            }
                         }
                         is NasCallResult.Err -> {
                             stillPending.add(pc)
                             val gateLabel = pc.gateName.ifBlank { pc.gateId }
                             regattaCrossingStatus = "Crossing retry failed ($gateLabel): ${cResult.message}"
+                            withContext(Dispatchers.Main) {
+                                updateRegattaLocalEventStatus(
+                                    current = { regattaLocalEventLog },
+                                    update = { next -> regattaLocalEventLog = next },
+                                    id = "crossing:${pc.gateId}",
+                                    uploadStatus = "failed"
+                                )
+                            }
                         }
                     }
                 }
@@ -3743,6 +3830,7 @@ fun StartLineScreen() {
                                                 regattaStopRaceTapCount = 0
                                                 regattaStopRaceLastTapEpochMs = 0L
                                                 regattaPrestartTrackLastEpochMs = 0L
+                                                regattaLocalEventLog = emptyList()
                                                 raceTrackPoints = emptyList()
                                                 currentLocation?.let { location ->
                                                     val now = System.currentTimeMillis()
@@ -3793,6 +3881,35 @@ fun StartLineScreen() {
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                }
+                                Spacer(modifier.height(4.dp))
+                                Text(
+                                    text = "Local gate times",
+                                    color = Color(0xFFE0E0E0),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (regattaLocalEventLog.isEmpty()) {
+                                    Text(
+                                        text = "No local start/crossing yet",
+                                        color = Color(0xFF9E9E9E),
+                                        fontSize = 12.sp
+                                    )
+                                } else {
+                                    regattaLocalEventLog
+                                        .sortedBy { it.epochMillis }
+                                        .forEach { entry ->
+                                            Text(
+                                                text = "${formatRegattaClockTime(entry.epochMillis)}  ${entry.label}  [${entry.uploadStatus}]",
+                                                color = when (entry.uploadStatus) {
+                                                    "sent" -> Color(0xFF81C784)
+                                                    "failed", "retry" -> Color(0xFFFFAB91)
+                                                    else -> Color(0xFFFFF176)
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                 }
                             }
                         },
@@ -4232,6 +4349,40 @@ private data class PendingStartSnapshot(
     val longitude: Double,
     val epochMillis: Long
 )
+
+private data class RegattaLocalEventLogEntry(
+    val id: String,
+    val label: String,
+    val epochMillis: Long,
+    val uploadStatus: String
+)
+
+private fun formatRegattaClockTime(epochMillis: Long): String {
+    return SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(epochMillis))
+}
+
+private fun appendOrUpdateRegattaLocalEvent(
+    current: () -> List<RegattaLocalEventLogEntry>,
+    update: (List<RegattaLocalEventLogEntry>) -> Unit,
+    entry: RegattaLocalEventLogEntry
+) {
+    val existing = current()
+    val withoutSame = existing.filterNot { it.id == entry.id }
+    update(withoutSame + entry)
+}
+
+private fun updateRegattaLocalEventStatus(
+    current: () -> List<RegattaLocalEventLogEntry>,
+    update: (List<RegattaLocalEventLogEntry>) -> Unit,
+    id: String,
+    uploadStatus: String
+) {
+    val next = current().map { entry ->
+        if (entry.id == id) entry.copy(uploadStatus = uploadStatus) else entry
+    }
+    update(next)
+}
+
 private data class LineDistanceInfo(
     val distanceMeters: Double,
     val signedDistanceMeters: Double,
